@@ -15,6 +15,7 @@ import os
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__
@@ -35,14 +36,20 @@ DISCLAIMER = "Это справка из государственного рее
 mcp: FastMCP = FastMCP(
     name="atomno-mcp-pharma",
     instructions=(
-        "Russian drug-reference MCP client. Official Minzdrav GRLS dump, "
-        "VEDL ceiling prices and Roszdravnadzor series letters: search, "
-        "registration card, INN, holder, status, ceiling price, recall. "
-        "Instruction text is not in the GRLS dump — that tool returns "
-        "ready=false with the reason. Not medical advice. Hosted API, "
-        "Pro key MCP_PHARMA_API_KEY. "
-        "Key: https://atomno-mcp.ru/pricing#pharma-pro."
+        "Поиск по названию или МНН — search_drug. Статус и даты регистрации "
+        "в ГРЛС — check_drug_registration. Поля конкретной карточки ГРЛС — "
+        "get_drug_card. Предельные цены производителей — get_zhnvlp_price. "
+        "Письма Росздравнадзора по серии — check_recall. Текст инструкции "
+        "не входит в загруженную выгрузку ГРЛС: get_instruction возвращает "
+        "причину недоступности. Для размещённого API требуется MCP_PHARMA_API_KEY. "
+        "Проверяйте ready, found и дату источника, если она указана. "
+        "Сведения реестров справочные."
     ),
+)
+
+# A hosted lookup may consume the customer's request quota.
+HOSTED_LOOKUP = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
 )
 
 _client: PharmaClient | None = None
@@ -113,13 +120,19 @@ async def _call(fn) -> dict[str, Any]:
     return await fn(client)
 
 
-@mcp.tool
+@mcp.tool(annotations=HOSTED_LOOKUP)
 async def check_drug_registration(
-    name: Annotated[str | None, Field(default=None, description="Торговое наименование (напр. «Панадол»).")] = None,
-    mnn: Annotated[str | None, Field(default=None, description="Международное непатентованное наименование / МНН (напр. «парацетамол»).")] = None,
-    ru_number: Annotated[str | None, Field(default=None, description="Номер регистрационного удостоверения (напр. «ЛП-001234»).")] = None,
+    name: Annotated[str | None, Field(default=None, description="Торговое название для отбора записей ГРЛС.")] = None,
+    mnn: Annotated[str | None, Field(default=None, description="Международное непатентованное наименование, например парацетамол.")] = None,
+    ru_number: Annotated[str | None, Field(default=None, description="Номер регистрационного удостоверения для точной сверки.")] = None,
 ) -> dict[str, Any]:
-    """Статус регистрации в ГРЛС: номер РУ, держатель, даты, статус. Задайте name, mnn или ru_number. Справка, не медицинский совет. Тариф Pro."""
+    """Проверить статус регистрации препарата в ГРЛС по названию, МНН или номеру РУ.
+
+    Укажите хотя бы один параметр. В matches возвращаются краткие реквизиты
+    совпавших регистраций: номер РУ, держатель, статус и даты. Для сведений о
+    форме выпуска и производителе конкретной записи используйте get_drug_card.
+    ready=true, found=false означает отсутствие совпадений в загруженном срезе.
+    """
     if not (name or mnn or ru_number):
         return _invalid_input("Укажите хотя бы одно: name, mnn или ru_number.")
     return await _hosted_call(
@@ -128,12 +141,19 @@ async def check_drug_registration(
     )
 
 
-@mcp.tool
+@mcp.tool(annotations=HOSTED_LOOKUP)
 async def get_drug_card(
-    name: Annotated[str | None, Field(default=None, description="Торговое наименование препарата.")] = None,
-    ru_number: Annotated[str | None, Field(default=None, description="Номер регистрационного удостоверения (РУ).")] = None,
+    name: Annotated[str | None, Field(default=None, description="Известное торговое название, если номер РУ неизвестен.")] = None,
+    ru_number: Annotated[str | None, Field(default=None, description="Номер РУ для выбора конкретной регистрации.")] = None,
 ) -> dict[str, Any]:
-    """Карточка из ГРЛС: торговое имя, МНН, формы, держатель, производитель, статус. Справка, не медицинский совет. Тариф Pro."""
+    """Получить подробную карточку ГРЛС по торговому названию или номеру РУ.
+
+    Поле card содержит первую совпавшую запись, включая доступные сведения
+    о формах выпуска, производителе и держателе. При нескольких совпадениях
+    сверьте номер РУ в card и other_matches. При ready=true и found=false
+    card равен null. Для сверки регистрационного статуса по МНН используйте
+    check_drug_registration.
+    """
     if not (name or ru_number):
         return _invalid_input("Укажите name или ru_number.")
     return await _hosted_call(
@@ -142,24 +162,35 @@ async def get_drug_card(
     )
 
 
-@mcp.tool
+@mcp.tool(annotations=HOSTED_LOOKUP)
 async def search_drug(
-    query: Annotated[str, Field(min_length=1, description="Строка поиска по торговому наименованию (ТН) или МНН.")],
-    limit: Annotated[int, Field(default=20, ge=1, le=100, description="Максимум результатов.")] = 20,
+    query: Annotated[str, Field(min_length=1, description="Торговое название или МНН для поиска совпадений в ГРЛС.")],
+    limit: Annotated[int, Field(default=20, ge=1, le=100, description="Верхняя граница числа совпадений, по умолчанию 20.")] = 20,
 ) -> dict[str, Any]:
-    """Поиск по ГРЛС: торговое наименование или МНН. Справка, не медицинский совет. Тариф Pro."""
+    """Найти варианты препарата в ГРЛС по торговому названию или МНН.
+
+    Подходит, когда номер РУ ещё неизвестен. Ответ содержит matches и count,
+    ограниченные limit. Используйте номер РУ подходящей записи для
+    get_drug_card или check_drug_registration.
+    """
     return await _hosted_call(
         "search_drug",
         lambda: _call(lambda c: c.search(query, limit)),
     )
 
 
-@mcp.tool
+@mcp.tool(annotations=HOSTED_LOOKUP)
 async def get_zhnvlp_price(
-    name: Annotated[str | None, Field(default=None, description="Торговое наименование препарата.")] = None,
-    mnn: Annotated[str | None, Field(default=None, description="МНН (позиция перечня ЖНВЛП).")] = None,
+    name: Annotated[str | None, Field(default=None, description="Торговое название для поиска в реестре цен ЖНВЛП.")] = None,
+    mnn: Annotated[str | None, Field(default=None, description="МНН для отбора цен разных торговых наименований.")] = None,
 ) -> dict[str, Any]:
-    """Предельная цена из реестра ЖНВЛП по названию или МНН. Справка, не медицинский совет. Тариф Pro."""
+    """Найти зарегистрированные предельные отпускные цены производителей по названию или МНН.
+
+    В items вернутся найденные записи ЖНВЛП с полем price_rub и доступными
+    данными об упаковке, производителе и статусе. Для сравнения сверяйте именно
+    упаковку и дату выгрузки. Сумма из реестра относится к предельной цене
+    производителя.
+    """
     if not (name or mnn):
         return _invalid_input("Укажите name или mnn.")
     return await _hosted_call(
@@ -168,12 +199,17 @@ async def get_zhnvlp_price(
     )
 
 
-@mcp.tool
+@mcp.tool(annotations=HOSTED_LOOKUP)
 async def check_recall(
-    name: Annotated[str | None, Field(default=None, description="Торговое наименование препарата.")] = None,
-    series: Annotated[str | None, Field(default=None, description="Номер серии (если известен).")] = None,
+    name: Annotated[str | None, Field(default=None, description="Торговое название препарата для поиска писем.")] = None,
+    series: Annotated[str | None, Field(default=None, description="Номер серии с упаковки или из документа, если известен.")] = None,
 ) -> dict[str, Any]:
-    """Письма Росздравнадзора о сериях: название, серия, тип письма, номер и дата. Справка, не медицинский совет. Тариф Pro."""
+    """Найти письма Росздравнадзора о контроле качества по названию лекарства или номеру серии.
+
+    Для конкретной серии передайте её номер и известное торговое название.
+    В items возвращаются письма с типом, номером, датой и серией. ready=true,
+    found=false означает отсутствие совпавших писем в загруженной выгрузке.
+    """
     if not (name or series):
         return _invalid_input("Укажите name или series.")
     return await _hosted_call(
@@ -182,12 +218,18 @@ async def check_recall(
     )
 
 
-@mcp.tool
+@mcp.tool(annotations=HOSTED_LOOKUP)
 async def get_instruction(
-    name: Annotated[str | None, Field(default=None, description="Торговое наименование препарата.")] = None,
-    ru_number: Annotated[str | None, Field(default=None, description="Номер регистрационного удостоверения (РУ).")] = None,
+    name: Annotated[str | None, Field(default=None, description="Торговое название для запроса инструкции, если номер РУ неизвестен.")] = None,
+    ru_number: Annotated[str | None, Field(default=None, description="Номер РУ препарата, к которому относится запрос инструкции.")] = None,
 ) -> dict[str, Any]:
-    """Текст инструкции в официальной выгрузке ГРЛС отсутствует, ответ ready=false с причиной. Тариф Pro."""
+    """Узнать статус доступности текста инструкции по торговому названию или номеру РУ.
+
+    Загруженная выгрузка ГРЛС содержит реквизиты регистрации, но не полный
+    текст инструкции. При доступном размещённом API этот метод возвращает
+    ready=false и причину в note или message_ru. Для форм выпуска и держателя
+    используйте get_drug_card, для статуса и дат — check_drug_registration.
+    """
     if not (name or ru_number):
         return _invalid_input("Укажите name или ru_number.")
     return await _hosted_call(
